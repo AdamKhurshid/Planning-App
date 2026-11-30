@@ -1,0 +1,54 @@
+{
+ "mode": "json",
+ "messages": [
+  {
+   "id": 1,
+   "role": "user",
+   "content": "Reschedule my Essay on November 22nd, I want you to break it into multiple events I'll complete over the following days",
+   "ts": "2026-11-19T13:04:33+00:00"
+  },
+  {
+   "id": 2,
+   "role": "assistant",
+   "content": "I can break down the Essay into multiple events. Please let me know how many days you want to spread the work over, and what the goal for each day should be.",
+   "tool_calls": [
+    {
+     "tool": "search_memory",
+     "arguments": {
+      "query": "Essay"
+     },
+     "ok": true,
+     "summary": "search_memory",
+     "error": null,
+     "ids": {},
+     "backup": "/home/abigdam/Planning-App/backend/agent/data/backups/pre-130454-96af85.json"
+    },
+    {
+     "tool": "list_events",
+     "arguments": {
+      "date": "2026-11-22"
+     },
+     "ok": false,
+     "summary": "2026-11-22",
+     "error": "Missing required argument(s): start_date, end_date. Valid: start_date, end_date.",
+     "ids": {},
+     "backup": "/home/abigdam/Planning-App/backend/agent/data/backups/pre-130517-cc9a8e.json"
+    },
+    {
+     "tool": "list_events",
+     "arguments": {
+      "start_date": "2026-11-22",
+      "end_date": "2026-11-22"
+     },
+     "ok": true,
+     "summary": "list_events",
+     "error": null,
+     "ids": {},
+     "backup": "/home/abigdam/Planning-App/backend/agent/data/backups/pre-130540-4da6c6.json"
+    }
+   ],
+   "backup": "/home/abigdam/Planning-App/backend/agent/data/backups/pre-130540-4da6c6.json",
+   "ts": "2026-11-19T13:04:33+00:00"
+  }
+ ]
+}

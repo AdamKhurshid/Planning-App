@@ -65,13 +65,6 @@ TEMPO_PASSWORD_HASH = env("TEMPO_PASSWORD_HASH")
 TEMPO_TIMEZONE = env("TEMPO_TIMEZONE", "UTC")
 TEMPO_CORS_ORIGINS = env("TEMPO_CORS_ORIGINS")
 
-# AI agent (local Ollama). Model default gemma4:e4b — set TEMPO_OLLAMA_MODEL
-# to e.g. gemma4:4b or any tag available in your `ollama list`.
-TEMPO_OLLAMA_HOST = env("TEMPO_OLLAMA_HOST", "http://127.0.0.1:11434")
-TEMPO_OLLAMA_MODEL = env("TEMPO_OLLAMA_MODEL", "gemma4:e4b")
-TEMPO_AGENT_MAX_ROUNDS = int(env("TEMPO_AGENT_MAX_ROUNDS", "5"))
-TEMPO_AGENT_UNDO_DEPTH = int(env("TEMPO_AGENT_UNDO_DEPTH", "5"))
-
 # --- Applications -----------------------------------------------------------
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -86,6 +79,7 @@ INSTALLED_APPS = [
     "planner",
     "projects",
     "scheduling",
+    "notes",
     "agent",
 ]
 
@@ -99,6 +93,9 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "config.middleware.CORSMiddleware",
 ]
+
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
 
 ROOT_URLCONF = "config.urls"
 
@@ -140,6 +137,10 @@ else:
             "NAME": BASE_DIR / "db.sqlite3",
         }
     }
+
+# File-backed test DB so agent backups/undo (plain sqlite file copies) work
+# under the test runner too. In-memory sqlite cannot be snapshotted safely.
+DATABASES["default"]["TEST"] = {"NAME": BASE_DIR / "test_db.sqlite3"}
 
 # --- DRF --------------------------------------------------------------------
 REST_FRAMEWORK = {

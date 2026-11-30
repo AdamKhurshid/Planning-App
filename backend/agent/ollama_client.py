@@ -37,7 +37,7 @@ def ollama_host() -> str:
 
 
 def ollama_model() -> str:
-    return str(getattr(settings, "TEMPO_OLLAMA_MODEL", "gemma4:e4b"))
+    return str(getattr(settings, "TEMPO_OLLAMA_MODEL", "qwen3.5:4b"))
 
 
 def _request(path: str, payload: dict | None, timeout: float) -> dict:
@@ -93,7 +93,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None, timeout: float =
     Low temperature + a prediction cap keep small local models from rambling
     or echoing the whole system prompt (a common 1B-class failure mode)."""
     payload: dict = {"model": ollama_model(), "messages": messages, "stream": False,
-                     "options": {"temperature": 0.2, "num_predict": 400}}
+                     "options": {"temperature": 0.1, "num_predict": 400}}
     if tools:
         payload["tools"] = tools
     try:

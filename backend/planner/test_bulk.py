@@ -119,8 +119,8 @@ class BulkActionTests(BaseAPITestCase):
     def test_bulk_complete_recurring_materializes(self):
         # A preferred time safely in the future so every COUNT slot lands.
         # When now+2h crosses midnight (suite run late in the UTC day) today's
-        # first slot is already past and is correctly skipped by the
-        # materializer — expect one fewer block in that case.
+        # first slot is already past and the materializer correctly skips it —
+        # expect one fewer block in that case.
         now = timezone.now()
         future = now + timedelta(hours=2)
         pref = future.strftime("%H:%M")

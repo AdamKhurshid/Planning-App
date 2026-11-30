@@ -37,6 +37,10 @@ python manage.py hash_password          # prompts privately, prints a hash
 
 # 2. Create the schema and check the setup:
 python manage.py migrate
+
+> **Updating an existing install?** New apps ship migrations — run
+> `python manage.py migrate` again after replacing the `backend/` folder,
+> or the new features (notes, agent) will answer with a 503 telling you the same.
 python manage.py setup
 
 # 3. Run the API:
@@ -85,71 +89,8 @@ localStorage, so the app opens offline (data sync offline queueing is a Phase 6 
 | **Calendar** | Side-by-side day columns (1/3/5/7-day), 2-week agenda and month grid; today/prev/next; tap to edit; drag entries to any slot or resize them from the bottom handle; press empty time to add an event, timed task or whole-day task — a timed task created this way is blocked into the slot you pressed immediately; recurring tasks appear as movable blocks with a per-day done toggle; **repeating whole-day tasks** appear as a chip on each occurrence with per-day done; prayer times shown when configured, including the **Zawaal line 15 minutes before Maghrib** |
 | **Tasks** | All tasks incl. standalone ones; search; Open / Unscheduled / No project / Done filters; tap to edit or complete; **Clean up groups** link for batch management. New non-recurring tasks can be blocked into a chosen calendar slot right at creation ("Block into calendar"); whole-day tasks can repeat (Daily / Weekdays / Weekly / Custom RRULE) — one chip per occurrence, ticked done per day |
 | **Projects** | Projects with live progress; + to create; tap for the detail screen (sections, tasks, reorder, edit) and **Schedule remaining work**: preview a plan, apply it, or undo it |
-| **Agent** | Chat with your local Ollama model (default `gemma3n:e4b`). It can create tasks, events and projects, schedule work, complete tasks, list/search anything, look up prayer times and holidays, and search its knowledge documents. A status chip shows whether Ollama is reachable. Every tool call is preceded by an automatic database backup, so the most recent agent messages can be undone with the ↺ button (data reverts, chat rewinds) |
-| **Notes** | Reserved for a free-form notes app — placeholder only for now |
 | **Clean up** | Group management: tasks grouped by **same title** (e.g. an imported "Duolingo" streak), **project**, **category**, **recurring series** or **status** (Running now / Open / Completed / Overdue / Unscheduled). Open a group, all members come pre-selected, then **Delete** (with confirmation — scheduled blocks incl. future recurring occurrences are cleared too) or **Mark done / not done** in bulk. Also purges **ghost blocks** — scheduled blocks left behind by tasks deleted before the delete-cascade existed |
 | **Settings** | Edit availability, prayer location/method/adjustments and holiday country; Clean up groups; sign out |
-
-## AI agent (Ollama + MCP)
-
-The **Agent** tab runs a local model through [Ollama](https://ollama.com) — nothing leaves
-your machine. Setup:
-
-```bash
-ollama pull gemma3n:e4b     # or any model tag; set TEMPO_OLLAMA_MODEL in backend/.env
-ollama serve
-```
-
-Then open the Agent tab — the dot turns green when the model is reachable. Gemma models have
-no native tool support in Ollama, so the agent automatically falls back to a strict JSON
-tool protocol (you'll see "json mode" in the status line); tool-capable models use the
-native protocol.
-
-**Defence in depth** (the model is treated as untrusted):
-
-- every tool argument is validated before anything runs — bad types, over-long strings,
-  impossible dates, out-of-range numbers and unknown fields are rejected with a readable
-  error that the agent can correct;
-- all data access is owner-scoped; tools return structured errors, never exceptions;
-- the chat loop caps tool rounds, truncates oversized tool output, and gives up gracefully;
-  Ollama being offline produces a friendly message, never a crash;
-- **a full database backup is taken before every tool call**. The most recent
-  `TEMPO_AGENT_UNDO_DEPTH` (default 5) agent messages show an ↺ Undo button — undoing
-  restores the database snapshot taken just before that message acted and rewinds the chat
-  to before the exchange. Chat history itself is file-backed
-  (`backend/agent/data/conversation.json`) and is never affected by undo.
-
-### MCP server
-
-The same validated tools are exposed as an MCP (Model Context Protocol) stdio server for
-external clients:
-
-```bash
-python manage.py run_mcp     # newline-delimited JSON-RPC 2.0 on stdio (protocol 2024-11-05)
-```
-
-Example client configuration (Claude Desktop and other MCP hosts):
-
-```json
-{ "mcpServers": { "tempo": { "command": "python", "args": ["backend/manage.py", "run_mcp"] } } }
-```
-
-It answers `initialize`, `tools/list` (13 tools) and `tools/call`; malformed frames get
-JSON-RPC error responses and the server never exits on bad input.
-
-### Memory and RAG documents
-
-Plain Markdown under `backend/agent/memory_files/` — inspect and edit freely:
-
-- `MEMORY.md` — base memory, always in the system prompt (who the user is, planner
-  conventions, prayer-aware etiquette);
-- `knowledge/*.md` — the RAG corpus (planner guide, agent conventions); the most relevant
-  sections are retrieved per message by term-overlap scoring;
-- `USER_NOTES.md` — grows automatically via the agent's `remember` tool (one line per
-  note, 200 KB cap).
-
-`backend/agent/data/` holds runtime state (conversation + backups) — it is created on
-first use and is never shipped in the archives.
 
 You can create everything in the app now; the API is still available directly, e.g.:
 

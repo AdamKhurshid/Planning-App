@@ -4,6 +4,5 @@
 __pycache__/
 node_modules/
 .venv/
-db.sqlite3
 dist/
 .expo/

@@ -1,5 +1,5 @@
 """Calendar entry tests: events, tasks, time blocks, dashboard."""
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -192,9 +192,7 @@ class TimeBlockTests(BaseAPITestCase):
 
 class DashboardTests(BaseAPITestCase):
     def test_today_overview(self):
-        # Anchor to 09:00 so the +3h block never rolls into tomorrow when the
-        # suite runs late in the UTC day (this test used to be time-flaky).
-        now = timezone.now().replace(hour=9, minute=0, second=0, microsecond=0)
+        now = timezone.now()
         project = Project.objects.create(
             owner=self.user, title="Learn CUDA", color="#8B5CF6",
             deadline=now + timedelta(days=10),
@@ -203,12 +201,18 @@ class DashboardTests(BaseAPITestCase):
                                         estimated_minutes=60, completed_at=now)
         task_open = Task.objects.create(owner=self.user, project=project, title="open thing",
                                         estimated_minutes=60, deadline=now - timedelta(hours=2))  # overdue
-        Event.objects.create(owner=self.user, title="Meeting", start=now + timedelta(hours=1),
-                             end=now + timedelta(hours=2))
-        TimeBlock.objects.create(owner=self.user, task=task_open, start=now + timedelta(hours=3),
-                                 end=now + timedelta(hours=4))
-        TimeBlock.objects.create(owner=self.user, task=task_done, start=now - timedelta(hours=2),
-                                 end=now - timedelta(hours=1))
+        # Anchor today's entries to fixed morning/afternoon hours: relative
+        # offsets cross midnight when the suite runs late in the day and the
+        # "today" window would silently drop them.
+        ten_am = timezone.make_aware(datetime.combine(timezone.localdate(), time(10, 0)))
+        two_pm = timezone.make_aware(datetime.combine(timezone.localdate(), time(14, 0)))
+        noon = timezone.make_aware(datetime.combine(timezone.localdate(), time(12, 0)))
+        Event.objects.create(owner=self.user, title="Meeting", start=noon,
+                             end=noon + timedelta(hours=1))
+        TimeBlock.objects.create(owner=self.user, task=task_open, start=ten_am,
+                                 end=ten_am + timedelta(hours=1))
+        TimeBlock.objects.create(owner=self.user, task=task_done, start=two_pm,
+                                 end=two_pm + timedelta(hours=1))
 
         response = self.client.get("/api/dashboard/today/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)

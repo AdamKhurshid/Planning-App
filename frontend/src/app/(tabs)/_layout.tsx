@@ -49,7 +49,7 @@ export default function TabsLayout() {
         name="agent"
         options={{
           title: "Agent",
-          tabBarIcon: ({ color, size }) => <Ionicons name="chatbubbles-outline" size={size} color={(color ?? colors.muted) as string} />,
+          tabBarIcon: ({ color, size }) => <Ionicons name="sparkles-outline" size={size} color={(color ?? colors.muted) as string} />,
         }}
       />
       <Tabs.Screen

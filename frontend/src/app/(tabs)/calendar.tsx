@@ -129,7 +129,7 @@ function layoutColumns(items: TimedItem[]): Map<string, { col: number; cols: num
 interface Rect { x: number; y: number; width: number; height: number }
 
 export default function CalendarScreen() {
-  const [mode, setMode] = useState<Mode>("5day"); // 5-day overview is the better default
+  const [mode, setMode] = useState<Mode>("day");
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()));
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [blocks, setBlocks] = useState<CalendarBlock[]>([]);

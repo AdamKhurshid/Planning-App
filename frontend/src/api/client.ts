@@ -9,7 +9,8 @@
 import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-const API_URL: string = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
+export const API_URL: string =
+  process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
 
 const QUEUE_KEY = "tempo.offline_queue.v1";
 
@@ -128,6 +129,11 @@ export async function flushQueue(): Promise<void> {
 
 let authToken: string | null = null;
 
+/** Current token for callers that bypass api() (streaming, multipart). */
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
 export function setAuthToken(token: string | null): void {
   authToken = token;
   if (token) {
@@ -142,9 +148,6 @@ interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   body?: unknown;
   params?: QueryParams;
-  /** Conversational requests (agent chat) must never be silently replayed
-   * later — set false to fail fast when offline instead of queueing. */
-  queueOnOffline?: boolean;
 }
 
 function buildURL(path: string, params?: QueryParams): string {
@@ -199,7 +202,7 @@ export async function api<T = unknown>(path: string, options: RequestOptions = {
     });
   } catch (err) {
     // Network unreachable: queue mutations for a later sync, then re-signal.
-    if (options.queueOnOffline !== false && options.method && options.method !== "GET") {
+    if (options.method && options.method !== "GET") {
       await enqueue({ method: options.method, path, body: options.body });
       throw new OfflineError();
     }

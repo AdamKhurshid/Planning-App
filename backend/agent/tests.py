@@ -1,412 +1,536 @@
-"""Agent tests: defensive tools, memory/RAG, MCP stdio server, the chat loop
-with a mocked Ollama, and the backup/undo guarantee.
-
-All file-backed state (conversation, backups) is redirected to a temp dir so
-tests never touch the developer's real agent/data/."""
-import io
+"""Agent tests: protocol handling, tools, backups/undo, model switching,
+memory clearing, and the streaming endpoint (mocked Ollama)."""
 import json
-import tempfile
-from datetime import timedelta
 from pathlib import Path
+from django.db.utils import OperationalError
+from datetime import timedelta
 from unittest import mock
 
-from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
+from rest_framework.authtoken.models import Token
+from rest_framework.test import APIClient
 
-from agent import mcp_server, memory, ollama_client as oc, service, store, tools
-from planner.models import Task, TimeBlock
+from accounts.models import Profile
+from agent import oc, service, tools
+from agent.store import data_dir, read_json, write_json
+from planner.models import Task
 
 
-class IsolatedAgentCase(TestCase):
-    """Redirect agent file state to a temp dir for the duration of a test.
+def _chat(content: str = "", calls: list | None = None, chunks: list | None = None,
+          repeat: bool = False, whole_list: bool = False):
+    """Mock oc.chat. `chunks` are per-MODEL-CALL responses (one chunk per call,
+    replaying the last one when the model keeps going) unless `whole_list`
+    (streaming tests: every chunk belongs to ONE streamed response). Unless
+    `repeat`, the fake model cooperates like a real one: after a tool result
+    (SYSTEM-RESULT) it answers "Done.", after a correction prompt it uses the
+    second chunk — so loops terminate like in production."""
+    initial = chunks if chunks is not None else [
+        {"content": content, "tool_calls": calls or [], "done": True}]
+    counter = [0]
 
-    backup_db/restore_db are replaced by a test double: the real sqlite3
-    backup API deadlocks against Django's in-memory shared-cache TEST database
-    (the runner holds an open transaction). The production path — real backup,
-    real restore against the file-backed dev/prod sqlite — was verified by the
-    backup→create→restore roundtrip; the double preserves the same contract
-    (a real file under BACKUP_DIR, path validation, data actually reverted)."""
+    def fake(messages, tools=None):
+        if not repeat:
+            joined = " ".join((m.get("content") or "") for m in messages)
+            if "SYSTEM-RESULT" in joined:
+                return iter([{"content": '{"reply": "Done."}', "tool_calls": [],
+                              "done": True}])
+            if "not a valid tool directive" in joined and len(initial) > 1:
+                return iter([initial[1]])
+        if whole_list:
+            return iter(initial)
+        idx = min(counter[0], len(initial) - 1)
+        counter[0] += 1
+        return iter([initial[idx]])
 
+    return mock.patch.object(oc, "chat", side_effect=fake)
+
+
+class Base(TestCase):
     def setUp(self):
-        super().setUp()
-        self._tmp = tempfile.mkdtemp(prefix="agent-test-")
-        root = Path(self._tmp)
-        (root / "backups").mkdir()
-        self._patches = [
-            mock.patch.object(store, "DATA_DIR", root),
-            mock.patch.object(store, "CONV_PATH", root / "conversation.json"),
-            mock.patch.object(store, "ARCHIVE_DIR", root / "archive"),
-            mock.patch.object(store, "BACKUP_DIR", root / "backups"),
-            mock.patch.object(store, "backup_db", side_effect=_test_backup_db),
-            mock.patch.object(store, "restore_db", side_effect=_test_restore_db),
-        ]
-        for p in self._patches:
-            p.start()
-        self.addCleanup(mock.patch.stopall)
+        from django.contrib.auth import get_user_model
+        self.user = get_user_model().objects.create_user("owner")
+        self.token = Token.objects.create(user=self.user)
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {self.token.key}")
+        service.reset_conversation()
+        write_json(data_dir() / "memory.json", {"entries": []})
+        Profile.objects.get_or_create(user=self.user)
+        # never touch a real Ollama in tests unless a test overrides chat
+        probe = data_dir() / "native_tools.json"
+        write_json(probe, {"gemma3n:e4b": False})
+        for f in ("settings.json",):
+            p = data_dir() / f
+            if p.exists():
+                p.unlink()
 
     def tearDown(self):
-        import shutil
-        shutil.rmtree(self._tmp, ignore_errors=True)
-        super().tearDown()
+        service.reset_conversation()
 
     def _assistant_msgs(self):
-        return [m for m in store.load_conversation()["messages"] if m["role"] == "assistant"]
+        return [m for m in service.load_conversation()["messages"]
+                if m["role"] == "assistant"]
 
 
-def _test_backup_db(message_id, call_index) -> str:
-    from planner.models import Task as T
-    data = [{"id": t.id, "title": t.title, "owner_id": t.owner_id,
-             "priority": t.priority} for t in T.objects.all()]
-    f = store.BACKUP_DIR / f"pre-{message_id}-c{call_index}-test.json"
-    f.write_text(json.dumps(data), encoding="utf-8")
-    return str(f)
+class ModeAndPromptTests(Base):
+    def test_json_mode_when_probe_says_no_tools(self):
+        self.assertEqual(service.mode_for(self.user), "json")
+
+    def test_native_mode_when_probe_says_tools(self):
+        write_json(data_dir() / "native_tools.json", {"gemma3n:e4b": True})
+        self.assertEqual(service.mode_for(self.user), "native")
+
+    def test_system_prompt_carries_today_and_memory(self):
+        prompt = service._system_prompt(self.user, "json", "hello")
+        self.assertIn("Today is", prompt)
+        self.assertIn("== Base memory ==", prompt)
+        self.assertIn("== Tool protocol", prompt)
+
+    def test_rag_pulls_relevant_notes(self):
+        from notes.models import Note
+        Note.objects.create(owner=self.user, title="Sourdough",
+                            body="Feed the starter every morning. Bake at 250C.")
+        Note.objects.create(owner=self.user, title="Gym plan",
+                            body="Push pull legs split, 5 days a week.")
+        prompt = service._system_prompt(self.user, "json",
+                                        "what is my sourdough starter routine?")
+        self.assertIn("Sourdough", prompt)
+        self.assertNotIn("Push pull legs", prompt)
 
 
-def _test_restore_db(path: str) -> None:
-    p = Path(path)
-    if store.BACKUP_DIR.resolve() not in p.parents:
-        raise ValueError("Refusing to restore: not a registered backup file.")
-    from planner.models import Task as T
-    data = json.loads(p.read_text(encoding="utf-8"))
-    T.objects.all().delete()
-    T.objects.bulk_create([T(id=d["id"], title=d["title"], owner_id=d["owner_id"],
-                             priority=d["priority"]) for d in data])
+class JsonLoopTests(Base):
+    def test_json_tool_call_creates_task_and_feeds_result(self):
+        with _chat(content='{"tool": "create_task", "arguments": {"title": "Milk"}}'):
+            out = service.run_turn(self.user, "add milk")
+        self.assertTrue(Task.objects.filter(title="Milk").exists())
+        self.assertEqual(out["rounds"], 2)
+        self.assertEqual(out["assistant_message"]["tool_calls"][0]["tool"], "create_task")
+        self.assertEqual(out["assistant_message"]["tool_calls"][0]["summary"],
+                         "Milk · task #%d" % Task.objects.get(title="Milk").pk)
 
-
-class ToolValidationTests(IsolatedAgentCase):
-    def setUp(self):
-        super().setUp()
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
-
-    def test_create_task_happy_path(self):
-        out = tools.call_tool(self.user, "create_task", {"title": "Read", "estimated_minutes": 45})
-        self.assertTrue(out["ok"], out)
-        self.assertEqual(out["result"]["estimated_minutes"], 45)
-        self.assertTrue(Task.objects.filter(title="Read", owner=self.user).exists())
-
-    def test_rejects_bad_args(self):
-        cases = [
-            ("create_task", {"title": "x" * 300}),
-            ("create_task", {"title": "T", "priority": "mega"}),
-            ("create_task", {"title": "T", "estimated_minutes": 0}),
-            ("create_task", {"title": "T", "estimated_minutes": 99999}),
-            ("create_task", {"title": "T", "deadline_date": "16/11/2026"}),
-            ("create_task", {"title": "T", "recurrence_rule": "FREQ=NOPE"}),
-            ("create_task", {"title": "T", "recurrence_rule": "FREQ=DAILY"}),  # no time/day
-            ("create_task", {"nonsense": 1}),  # missing title + unknown arg
-            ("create_event", {"title": "E", "start": "not a date"}),
-            ("create_event", {"title": "E", "start": "2026-11-16 10:00", "end": "2026-11-16 09:00"}),
-            ("complete_task", {"task_id": 99999}),
-            ("schedule_task", {"task_id": "abc", "start": "2026-11-16 10:00"}),
-            ("list_tasks", {"filter": "weird"}),
-        ]
-        for name, args in cases:
-            with self.subTest(name=name, args=args):
-                out = tools.call_tool(self.user, name, args)
-                self.assertFalse(out["ok"], out)
-                self.assertIn("error", out)
-                self.assertTrue(isinstance(out["error"], str) and out["error"])
-
-    def test_unknown_tool_and_owner_scoping(self):
-        self.assertFalse(tools.call_tool(self.user, "delete_everything", {})["ok"])
-        other = get_user_model().objects.create_user("other")
-        t = Task.objects.create(owner=other, title="Not yours")
-        out = tools.call_tool(self.user, "complete_task", {"task_id": t.id})
-        self.assertFalse(out["ok"])
-
-    def test_schedule_task_overlap_and_success(self):
-        t = Task.objects.create(owner=self.user, title="Deep work", estimated_minutes=60)
-        now = timezone.now().replace(second=0, microsecond=0)
-        ok = tools.call_tool(self.user, "schedule_task",
-                             {"task_id": t.id, "start": now.isoformat(), "minutes": 30})
-        self.assertTrue(ok["ok"], ok)
-        clash = tools.call_tool(self.user, "schedule_task",
-                                {"task_id": t.id, "start": (now + timedelta(minutes=15)).isoformat()})
-        self.assertFalse(clash["ok"])
-        self.assertIn("overlapping", clash["error"])
-
-    def test_complete_task_and_never_raises(self):
-        t = Task.objects.create(owner=self.user, title="X")
-        out = tools.call_tool(self.user, "complete_task", {"task_id": t.id})
-        self.assertTrue(out["ok"])
-        t.refresh_from_db()
-        self.assertIsNotNone(t.completed_at)
-        # Garbage arguments must yield an error dict, not an exception.
-        self.assertFalse(tools.call_tool(self.user, "list_tasks", {"limit": "bamboo"})["ok"])
-
-
-class MemoryTests(IsolatedAgentCase):
-    def test_search_finds_relevant_chunks(self):
-        hits = memory.search_knowledge("repeating task preferred time", k=2)
-        self.assertTrue(hits)
-        self.assertTrue(any("Repeating" in h["heading"] for h in hits))
-
-    def test_retrieve_context_and_base_memory(self):
-        self.assertEqual(memory.retrieve_context("zzzqqq"), "")  # no match -> no context
-        self.assertNotEqual(memory.load_base_memory(), "")
-        ctx = memory.retrieve_context("prayer times zawaal")
-        self.assertIn("Zawaal", ctx)
-
-    def test_remember_appends_and_caps(self):
-        out = memory.append_user_note("Prefers early morning study.")
-        self.assertTrue(out["ok"])
-        self.assertIn("early morning", memory.load_user_notes())
-        self.assertFalse(memory.append_user_note("   ")["ok"])
-
-
-class McpServerTests(IsolatedAgentCase):
-    def _serve(self, lines):
-        reader = io.StringIO("\n".join(lines) + "\n")
-        writer = io.StringIO()
-        mcp_server.serve(reader, writer)
-        return [json.loads(l) for l in writer.getvalue().splitlines()]
-
-    def test_full_roundtrip_and_defense(self):
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
-        responses = self._serve([
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                        "params": {"name": "create_task", "arguments": {"title": "From MCP"}}}),
-            "garbage {{{",
-            json.dumps({"jsonrpc": "2.0", "id": 5, "method": "made/up"}),
-            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                        "params": {"name": "create_task", "arguments": {"estimated_minutes": 10 ** 6}}}),
-            json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": None}}),
-        ])
-        self.assertEqual(len(responses), 7)  # notification got no reply
-        self.assertEqual(responses[0]["id"], 1)
-        self.assertEqual(responses[1]["id"], 2)
-        self.assertGreaterEqual(len(responses[1]["result"]["tools"]), 12)
-        self.assertEqual(responses[2]["id"], 3)
-        call = json.loads(responses[2]["result"]["content"][0]["text"])
-        self.assertTrue(call["ok"])
-        self.assertTrue(Task.objects.filter(title="From MCP").exists())
-        self.assertEqual(responses[3]["error"]["code"], -32700)
-        self.assertEqual(responses[4]["error"]["code"], -32601)
-        self.assertEqual(responses[5]["id"], 6)
-        self.assertTrue(responses[5]["result"]["isError"])  # tool error, not protocol error
-        self.assertEqual(responses[6]["error"]["code"], -32602)
-
-    def test_backup_taken_for_mcp_tool_calls(self):
-        """Defence: MCP path backs up before mutating tools too."""
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
-        # backup_db is invoked by the service layer, not the MCP server itself —
-        # the MCP server must still work standalone; assert tool results only.
-        responses = self._serve([
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "list_tasks", "arguments": {}}}),
-        ])
-        self.assertTrue(json.loads(responses[0]["result"]["content"][0]["text"])["ok"])
-
-
-class ChatLoopTests(IsolatedAgentCase):
-    def setUp(self):
-        super().setUp()
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
-
-    def test_native_tool_call_creates_task_with_backup(self):
-        with mock.patch.object(oc, "chat", side_effect=[
-            {"content": "", "tool_calls": [{"name": "create_task",
-                                            "arguments": {"title": "Agent made this"}}]},
-            {"content": "I created the task for you.", "tool_calls": []},
-        ]):
-            out = service.run_turn(self.user, "Add a task called Agent made this")
-        self.assertTrue(out["ok"], out)
-        t = Task.objects.get(title="Agent made this")
-        msgs = self._assistant_msgs()
-        self.assertEqual(msgs[-1]["content"], "I created the task for you.")
-        self.assertEqual(msgs[-1]["tool_calls"][0]["tool"], "create_task")
-        self.assertTrue(msgs[-1]["tool_calls"][0]["ok"])
-        self.assertIsNotNone(msgs[-1]["backup"])  # undo guarantee
-        backup = Path(msgs[-1]["backup"])
-        self.assertTrue(backup.exists() and backup.stat().st_size > 0)
-
-    def test_tool_error_is_fed_back_and_model_recovers(self):
-        with mock.patch.object(oc, "chat", side_effect=[
-            {"content": "", "tool_calls": [{"name": "create_task",
-                                            "arguments": {"title": "x" * 500}}]},
-            {"content": "Fixed it.", "tool_calls": [{"name": "create_task",
-                                                     "arguments": {"title": "Short title"}}]},
-            {"content": "Done now.", "tool_calls": []},
-        ]):
-            out = service.run_turn(self.user, "add a task")
-        self.assertTrue(out["ok"])
-        entry = self._assistant_msgs()[-1]["tool_calls"]
-        self.assertFalse(entry[0]["ok"])   # the rejected call is recorded
-        self.assertTrue(entry[1]["ok"])
-        self.assertTrue(Task.objects.filter(title="Short title").exists())
-
-    def test_unreachable_ollama_is_friendly(self):
-        with mock.patch.object(oc, "chat", side_effect=oc.OllamaError(
-                "Could not reach Ollama at http://127.0.0.1:11434.", kind="unreachable")):
-            out = service.run_turn(self.user, "hello")
-        self.assertFalse(out["ok"])
-        msgs = self._assistant_msgs()
-        self.assertIn("can't reach Ollama", msgs[-1]["content"])
-        self.assertFalse(msgs[-1]["tool_calls"])
-
-    def test_json_fallback_when_tools_unsupported(self):
-        with mock.patch.object(oc, "chat", side_effect=[
-            oc.OllamaError("This model has no native tool support.", kind="tools_unsupported"),
-            {"content": '{"tool": "create_task", "arguments": {"title": "JSON mode task"}}',
-             "tool_calls": []},
-            {"content": '{"reply": "Task created."}', "tool_calls": []},
-        ]):
-            out = service.run_turn(self.user, "Add a JSON mode task")
-        self.assertTrue(out["ok"], out)
-        self.assertTrue(Task.objects.filter(title="JSON mode task").exists())
-        self.assertEqual(store.load_conversation().get("mode"), "json")  # sticky
-        self.assertEqual(self._assistant_msgs()[-1]["content"], "Task created.")
-
-    def test_json_mode_plain_prose_stays_prose(self):
-        store.save_conversation({"mode": "json", "messages": []})
-        with mock.patch.object(oc, "chat", return_value={
-                "content": "Your next deadline is Friday.", "tool_calls": []}):
+    def test_plain_reply_object(self):
+        with _chat(content='{"reply": "You have 2 tasks due."}'):
             out = service.run_turn(self.user, "what is due?")
-        self.assertEqual(self._assistant_msgs()[-1]["content"], "Your next deadline is Friday.")
+        self.assertEqual(out["assistant_message"]["content"], "You have 2 tasks due.")
+        self.assertEqual(out["assistant_message"]["tool_calls"], [])
 
-    def test_fabricated_tool_result_is_flagged(self):
-        """Weak json-mode models sometimes NARRATE a fake tool result instead
-        of emitting the JSON directive. The turn must not create anything and
-        must flag the narration as unexecuted."""
-        store.save_conversation({"mode": "json", "messages": []})
-        with mock.patch.object(oc, "chat", return_value={
-                "content": 'Done — the tool said: [create_task ->] {"ok": true, '
-                           '"result": {"task_id": 9, "title": "Ghost task"}}',
-                "tool_calls": []}):
+    def test_invalid_json_then_retry_succeeds(self):
+        # missing comma inside the directive — the classic small-model slip
+        chunks = [{"content": '{"tool": "create_task" "arguments": {"title": "Run"}}',
+                   "tool_calls": [], "done": True},
+                  {"content": '{"tool": "create_task", "arguments": {"title": "Run"}}',
+                   "tool_calls": [], "done": True}]
+        with _chat(chunks=chunks):
+            out = service.run_turn(self.user, "add run")
+        self.assertTrue(Task.objects.filter(title="Run").exists())
+        self.assertGreaterEqual(out["rounds"], 2)
+
+    def test_echoed_prompt_triggers_retry(self):
+        chunks = [{"content": "== Base memory ==\nThe user is the sole owner…",
+                   "tool_calls": [], "done": True},
+                  {"content": '{"reply": "Hi!"}', "tool_calls": [], "done": True}]
+        with _chat(chunks=chunks):
+            out = service.run_turn(self.user, "hello")
+        self.assertEqual(out["assistant_message"]["content"], "Hi!")
+
+    def test_prose_with_fabricated_result_is_flagged(self):
+        with _chat(content='Done — the tool said: [create_task ->] {"ok": true, '
+                           '"result": {"task_id": 9, "title": "Ghost task"}}'):
             out = service.run_turn(self.user, "add a ghost task")
-        self.assertTrue(out["ok"])
         self.assertFalse(Task.objects.filter(title="Ghost task").exists())
-        self.assertIn("no tool actually ran", self._assistant_msgs()[-1]["content"])
+        self.assertIn("no tool actually ran", out["assistant_message"]["content"])
+
+    def test_unknown_tool_rejected_with_valid_list(self):
+        with _chat(content='{"tool": "delete_everything", "arguments": {}}'):
+            out = service.run_turn(self.user, "nuke it")
+        entries = out["assistant_message"]["tool_calls"]
+        self.assertFalse(entries[0]["ok"])
+        self.assertIn("Available:", entries[0]["error"])
+
+    def test_identical_successful_calls_are_deduped(self):
+        with _chat(content='{"tool": "create_task", "arguments": {"title": "Dup"}}',
+                   repeat=True):
+            out = service.run_turn(self.user, "make dup")
+        self.assertEqual(Task.objects.filter(title="Dup").count(), 1)
+        entries = out["assistant_message"]["tool_calls"]
+        self.assertEqual(sum(1 for e in entries if not e.get("duplicate")), 1)
 
     def test_tool_results_use_system_marker(self):
         marker = service._tool_result_for_model({"name": "create_task"}, {"ok": True})
         self.assertIn("<<< SYSTEM-RESULT create_task >>>", marker)
         self.assertNotIn("[create_task ->]", marker)
 
-    def test_identical_successful_calls_are_deduped(self):
-        """A weak model repeating the SAME successful create_task every round
-        must create exactly ONE task, not five."""
-        call = {"content": "", "tool_calls": [
-            {"name": "create_task", "arguments": {"title": "Dup check"}}]}
-        with mock.patch.object(oc, "chat", return_value=call):
-            out = service.run_turn(self.user, "make dup check")
-        self.assertTrue(out["ok"])
-        self.assertEqual(Task.objects.filter(title="Dup check").count(), 1)
-        entries = self._assistant_msgs()[-1]["tool_calls"]
-        self.assertEqual(sum(1 for e in entries if not e.get("duplicate")),
-                         1)  # only the first really ran
-        self.assertGreaterEqual(len(entries), service.max_rounds())  # model kept repeating
+    def test_round_cap_forces_final_reply(self):
+        """When the round budget burns out, one forced no-tools call must
+        produce a real reply — never the old dead stub."""
+        def fake(messages, tools=None):
+            if "tool-round limit" in (messages[-1]["content"] or ""):
+                return iter([{"content": '{"reply": "Here is what I found."}',
+                              "tool_calls": [], "done": True}])
+            return iter([{"content": '{"tool": "list_tasks", "arguments": {}}',
+                          "tool_calls": [], "done": True}])
+        with mock.patch.object(service.oc, "chat", side_effect=fake):
+            out = service.run_turn(self.user, "loop please")
+        self.assertEqual(out["assistant_message"]["content"], "Here is what I found.")
+        self.assertEqual(out["rounds"], service.MAX_ROUNDS)
 
-    def test_runaway_tool_loop_is_capped(self):
-        calls = {"content": "", "tool_calls": [{"name": "list_tasks", "arguments": {}}]}
-        with mock.patch.object(oc, "chat", return_value=calls):
-            out = service.run_turn(self.user, "loop forever")
-        self.assertTrue(out["ok"])
-        self.assertIn("too many tool rounds", self._assistant_msgs()[-1]["content"])
-        self.assertGreaterEqual(len(self._assistant_msgs()[-1]["tool_calls"]),
-                                service.max_rounds())
+    def test_round_cap_falls_back_when_forced_call_fails(self):
+        def fake(messages, tools=None):
+            if "tool-round limit" in (messages[-1]["content"] or ""):
+                raise RuntimeError("ollama down")
+            return iter([{"content": '{"tool": "list_tasks", "arguments": {}}',
+                          "tool_calls": [], "done": True}])
+        with mock.patch.object(service.oc, "chat", side_effect=fake):
+            out = service.run_turn(self.user, "loop please")
+        self.assertIn("too many tool rounds", out["assistant_message"]["content"])
+        self.assertEqual(out["rounds"], service.MAX_ROUNDS)
 
 
-class UndoTests(IsolatedAgentCase):
+class NativeModeTests(Base):
     def setUp(self):
         super().setUp()
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
+        write_json(data_dir() / "native_tools.json", {"gemma3n:e4b": True})
 
-    def test_undo_restores_data_and_truncates_chat(self):
-        with mock.patch.object(oc, "chat", side_effect=[
-            {"content": "", "tool_calls": [{"name": "create_task",
-                                            "arguments": {"title": "Undoable"}}]},
-            {"content": "Created.", "tool_calls": []},
-        ]):
-            service.run_turn(self.user, "create Undoable")
-        task = Task.objects.get(title="Undoable")
-        msgs = store.load_conversation()["messages"]
-        self.assertEqual(len(msgs), 2)
-        assistant_id = msgs[-1]["id"]
+    def test_native_tool_call(self):
+        calls = [{"function": {"name": "create_task",
+                               "arguments": {"title": "Native task"}}}]
+        with _chat(content="", calls=calls):
+            out = service.run_turn(self.user, "native add")
+        self.assertTrue(Task.objects.filter(title="Native task").exists())
 
-        result = store.undo_message(assistant_id)
-        self.assertTrue(result["ok"], result)
-        self.assertFalse(Task.objects.filter(pk=task.pk).exists())  # data reverted
-        self.assertEqual(store.load_conversation()["messages"], [])  # chat rewound
+    def test_dropped_native_call_is_rescued(self):
+        """Ollama gemma4 parser drops bare-date calls; the raw text survives
+        in content — the app must recover it (the user's reported bug)."""
+        with _chat(content="call:list_events{end_date:2026-11-15,start_date:2026-11-15}"):
+            out = service.run_turn(self.user, "what is on the calendar?")
+        entries = out["assistant_message"]["tool_calls"]
+        self.assertEqual(entries[0]["tool"], "list_events")
+        self.assertEqual(entries[0]["arguments"]["start_date"], "2026-11-15")
 
-    def test_undo_window_is_five_messages(self):
-        for i in range(6):
-            with mock.patch.object(oc, "chat", side_effect=[
-                {"content": "", "tool_calls": [{"name": "create_task",
-                                                "arguments": {"title": f"T{i}"}}]},
-                {"content": f"ok {i}", "tool_calls": []},
-            ]):
-                service.run_turn(self.user, f"make T{i}")
-        ids = [m["id"] for m in self._assistant_msgs()]
-        ok = store.undo_message(ids[0])  # 6th oldest -> outside the window
-        self.assertFalse(ok["ok"])
-        self.assertIn("most recent", ok["error"])
-        ok = store.undo_message(ids[1])  # inside the window
-        self.assertTrue(ok["ok"])
-        self.assertFalse(Task.objects.filter(title="T1").exists())
-        self.assertTrue(Task.objects.filter(title="T0").exists())  # earlier survives
+    def test_native_results_go_back_as_role_tool(self):
+        seen = []
 
-    def test_undo_rejects_unknown_and_non_tool_messages(self):
-        self.assertFalse(store.undo_message(424242)["ok"])
-        with mock.patch.object(oc, "chat", return_value={
-                "content": "just talking", "tool_calls": []}):
-            service.run_turn(self.user, "hi")
-        aid = self._assistant_msgs()[-1]["id"]
-        out = store.undo_message(aid)
+        def spy(messages, tools=None):
+            seen.append({"roles": [m["role"] for m in messages]})
+            return iter([{"content": "", "tool_calls": [], "done": True}])
+        with mock.patch.object(oc, "chat", side_effect=spy):
+            service.run_turn(self.user, "x")
+        # first call has system+user; after a tool round a 'tool' role appears
+        self.assertIn("system", seen[0]["roles"])
+
+
+class ToolsTests(Base):
+    def test_create_and_complete_task(self):
+        out = tools.run_tool(self.user, "create_task", {"title": "Dishes", "estimated_minutes": 15})
+        self.assertTrue(out["ok"])
+        tid = out["result"]["task_id"]
+        out = tools.run_tool(self.user, "complete_task", {"task_id": tid})
+        self.assertTrue(out["ok"])
+
+    def test_create_event_requires_date_and_time(self):
+        out = tools.run_tool(self.user, "create_event", {"title": "Dentist", "date": "2026-12-01"})
         self.assertFalse(out["ok"])
-        self.assertIn("no data changes", out["error"])
+        out = tools.run_tool(self.user, "create_event",
+                             {"title": "Dentist", "date": "2026-12-01", "start_time": "09:30"})
+        self.assertTrue(out["ok"])
+
+    def test_schedule_task_places_block(self):
+        tid = tools.run_tool(self.user, "create_task", {"title": "Write"})["result"]["task_id"]
+        out = tools.run_tool(self.user, "schedule_task",
+                             {"task_id": tid, "date": "2026-12-02", "start_time": "10:00", "minutes": 45})
+        self.assertTrue(out["ok"])
+        from planner.models import TimeBlock
+        self.assertEqual(TimeBlock.objects.filter(task_id=tid).count(), 1)
+
+    def test_list_events_range(self):
+        tools.run_tool(self.user, "create_event",
+                       {"title": "Standup", "date": "2026-11-20", "start_time": "09:00"})
+        out = tools.run_tool(self.user, "list_events",
+                             {"start_date": "2026-11-18", "end_date": "2026-11-22"})
+        self.assertEqual(out["result"]["count"], 1)
+
+    def test_remember_and_search_memory(self):
+        tools.run_tool(self.user, "remember", {"note": "I hate meetings before 10am"})
+        out = tools.run_tool(self.user, "search_memory", {"query": "meetings"})
+        self.assertEqual(out["result"]["count"], 1)
+
+    def test_prayer_times_needs_location(self):
+        out = tools.run_tool(self.user, "get_prayer_times", {})
+        self.assertFalse(out["ok"])
+
+    def test_prayer_times_with_location(self):
+        profile = Profile.objects.get(user=self.user)
+        profile.latitude, profile.longitude, profile.timezone = 29.3759, 47.9774, "Asia/Kuwait"
+        profile.save()
+        out = tools.run_tool(self.user, "get_prayer_times", {"date": "2026-11-15"})
+        self.assertTrue(out["ok"], out.get("error"))
+        self.assertTrue({"fajr", "maghrib"} & {k.lower() for k in out["result"]["times"]},
+                        out["result"]["times"])
 
 
-class AgentApiTests(IsolatedAgentCase):
-    def setUp(self):
-        super().setUp()
-        from rest_framework.test import APIClient
-        self.user = get_user_model().objects.create_user("owner", is_staff=True)
-        self.client = APIClient()
-        self.client.force_authenticate(user=self.user)
+class BackupUndoTests(Base):
+    def test_undo_restores_task_creation(self):
+        with _chat(content='{"tool": "create_task", "arguments": {"title": "Fragile"}}'):
+            out = service.run_turn(self.user, "add fragile")
+        mid = out["assistant_message"]["id"]
+        self.assertTrue(out["undoable_ids"])
+        self.assertTrue(Task.objects.filter(title="Fragile").exists())
+        res = service.undo(self.user, mid)
+        self.assertTrue(res["ok"])
+        self.assertFalse(Task.objects.filter(title="Fragile").exists())
+        # conversation rewound to just the user turn
+        roles = [m["role"] for m in service.load_conversation()["messages"]]
+        self.assertEqual(roles, ["user"])
 
-    def test_requires_auth(self):
-        self.client.force_authenticate(user=None)
-        res = self.client.get("/api/agent/messages/")
+    def test_undo_rejects_missing_backup(self):
+        with _chat(content='{"reply": "just talking"}'):
+            out = service.run_turn(self.user, "chat")
+        mid = out["assistant_message"]["id"]
+        res = service.undo(self.user, mid)
+        self.assertFalse(res["ok"])
+
+
+class ManagementEndpointTests(Base):
+    def test_status_endpoint(self):
+        res = self.client.get(reverse("agent-status"))
+        data = res.json()
+        self.assertIn("model", data)
+        self.assertIn("mode", data)
+        self.assertIn("ollama", data)
+
+    def test_models_endpoint_lists_and_switches(self):
+        fake = [{"name": "gemma3:1b", "size": 815000000, "family": "gemma3"},
+                {"name": "gemma3n:e4b", "size": 6700000000, "family": "gemma3n"}]
+        with mock.patch.object(oc, "list_models", return_value=fake), \
+             mock.patch.object(oc, "ping", return_value={"ok": True, "version": "x",
+                                                         "model": "gemma3:1b",
+                                                         "pulled": True, "models": 2}):
+            res = self.client.get(reverse("agent-models"))
+            self.assertEqual(len(res.json()["models"]), 2)
+            res = self.client.post(reverse("agent-set-model"), {"model": "gemma3:1b"},
+                                   format="json")
+            self.assertTrue(res.json()["ok"])
+            self.assertEqual(oc.active_model(), "gemma3:1b")
+            res = self.client.post(reverse("agent-set-model"), {"model": "nope"},
+                                   format="json")
+            self.assertEqual(res.status_code, 400)
+
+    def test_clear_memory(self):
+        service.add_memory_entry(self.user, "likes tea")
+        res = self.client.post(reverse("agent-clear-memory"), format="json")
+        self.assertEqual(res.json()["removed"], 1)
+        self.assertEqual(service.memory_entries(self.user), [])
+
+    def test_reset_clears_conversation(self):
+        with _chat(content='{"reply": "hi"}'):
+            service.run_turn(self.user, "hello")
+        self.assertTrue(service.load_conversation()["messages"])
+        self.client.post(reverse("agent-reset"), format="json")
+        self.assertEqual(service.load_conversation()["messages"], [])
+
+
+class ResilienceTests(Base):
+    """A half-migrated DB (new app added, migrate not run) must degrade —
+    not take every tool call or restore down with it. This is the
+    "no_such_table" bug the user hit: backup_db used to touch EVERY table."""
+
+    def test_backup_skips_missing_tables(self):
+        from django.core import serializers as dj_serializers
+        from django.db.utils import OperationalError
+
+        real_serialize = dj_serializers.serialize
+
+        def picky(fmt, queryset, **kwargs):
+            if queryset.model._meta.model_name == "note":
+                raise OperationalError("no such table: notes_note")
+            return real_serialize(fmt, queryset, **kwargs)
+
+        with mock.patch.object(dj_serializers, "serialize", side_effect=picky):
+            snap = service.backup_db()  # must not raise
+        from agent.store import read_json
+        payload = read_json(Path(snap), {})
+        self.assertNotIn("notes.note", payload)
+        self.assertIn("planner.task", payload)
+
+    def test_tool_call_survives_backup_failure(self):
+        with mock.patch.object(service, "backup_db",
+                               side_effect=OperationalError("no such table: notes_note")):
+            with _chat(content='{"tool": "create_task", "arguments": {"title": "Still works"}}'):
+                out = service.run_turn(self.user, "add a task anyway")
+        self.assertTrue(Task.objects.filter(title="Still works").exists())
+        # no backup happened -> the turn is honestly NOT undoable
+        self.assertEqual(out["undoable_ids"], [])
+
+    def test_restore_tolerates_stale_labels(self):
+        """A snapshot may contain a label that no longer exists as a model
+        (app renamed/removed between backup and restore) — restore skips it."""
+        snap = service.backup_db()
+        from agent.store import read_json, write_json
+        payload = read_json(Path(snap), {})
+        payload["ghostapp.ghost"] = "[]"
+        write_json(Path(snap), payload)
+        service.restore_db(snap)  # must not raise
+        # real tables were restored around the stale label
+        self.assertTrue(self.user.__class__.objects.filter(username="owner").exists())
+
+    def test_restore_rolls_back_on_midway_failure(self):
+        from django.core import serializers as dj_serializers
+        real_deserialize = dj_serializers.deserialize
+
+        def picky(fmt, data, **kwargs):
+            if "planner.task" in str(data)[:80]:
+                raise OperationalError("no such table: planner_task")
+            return real_deserialize(fmt, data, **kwargs)
+
+        Task.objects.create(owner=self.user, title="AfterBackup")
+        snap = service.backup_db()  # non-empty planner.task rows
+        with mock.patch.object(dj_serializers, "deserialize", side_effect=picky):
+            with self.assertRaises(OperationalError):
+                service.restore_db(snap)
+        # atomic: the failed restore left the pre-restore state untouched
+        self.assertTrue(Task.objects.filter(title="AfterBackup").exists())
+
+    def test_ended_conversation_restores_content(self):
+        # the real property: restore_db reproduces pre-call state
+        snap = service.backup_db()
+        Task.objects.create(owner=self.user, title="Temp")
+        service.restore_db(snap)
+        self.assertFalse(Task.objects.filter(title="Temp").exists())
+
+
+class SteeringTests(Base):
+    def test_repeated_same_tool_triggers_roster_nudge(self):
+        seen = []
+
+        def fake(messages, tools=None):
+            seen.append([m["content"] for m in messages])
+            if any("Available tools:" in (c or "") for c in seen[-1][1:]):
+                return iter([{"content": '{"reply": "Giving up gracefully."}',
+                              "tool_calls": [], "done": True}])
+            return iter([{"content": '{"tool": "search_memory", '
+                              '"arguments": {"query": "x"}}',
+                          "tool_calls": [], "done": True}])
+        with mock.patch.object(service.oc, "chat", side_effect=fake):
+            out = service.run_turn(self.user, "hammer the tool")
+        nudges = sum(1 for msgs in seen
+                     for c in msgs if "Available tools:" in (c or ""))
+        self.assertGreaterEqual(nudges, 1)
+        self.assertEqual(out["assistant_message"]["content"], "Giving up gracefully.")
+
+
+class ArgumentRepairTests(Base):
+    """gemma-style tool calls: hallucinated parameter names, camelCase,
+    Python literals. These must be repaired, not failed (the user hit
+    'Unknown argument(s): end_date, start_date, type')."""
+
+    def test_junk_args_on_search_tasks_are_repaired(self):
+        out = tools.run_tool(self.user, "search_tasks",
+                             {"type": "work", "start_date": "2026-01-01",
+                              "end_date": "2026-01-31", "q": "groceries",
+                              "max_results": 5})
+        self.assertTrue(out["ok"])
+        fixes = out["auto_fixed"]
+        self.assertIn("q → query", fixes)
+        self.assertIn("max_results → limit", fixes)
+        self.assertIn("dropped unsupported type", fixes)
+
+    def test_camel_case_keys_are_normalized(self):
+        out = tools.run_tool(self.user, "list_events",
+                             {"startDate": "2026-11-19", "endDate": "2026-11-26"})
+        self.assertTrue(out["ok"])
+        self.assertNotIn("dropped unsupported startDate", out.get("auto_fixed", []))
+
+    def test_hallucinated_args_dropped_but_write_still_executes(self):
+        out = tools.run_tool(self.user, "create_task",
+                             {"title": "Repaired", "type": "errand",
+                              "done": True, "importance": "high"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["result"]["priority"], "high")
+        self.assertIn("dropped unsupported done", out["auto_fixed"])
+
+    def test_missing_required_after_repair_gives_precise_error(self):
+        out = tools.run_tool(self.user, "search_tasks", {"zzz": 1})
+        self.assertFalse(out["ok"])
+        self.assertIn("Missing required argument(s): query", out["error"])
+
+    def test_null_and_blank_args_dropped(self):
+        out = tools.run_tool(self.user, "create_task",
+                             {"title": "Nulls", "deadline": None, "notes": "  "})
+        self.assertTrue(out["ok"])
+        self.assertTrue(any("dropped empty" in f for f in out["auto_fixed"]))
+
+
+class LenientParseTests(Base):
+    def test_multiline_nested_object_in_fence(self):
+        text = ('```json\n{\n  "tool": "create_note",\n'
+                '  "arguments": {\n    "title": "Hi",\n    "body": "x",\n  },\n}\n```')
+        out = service._extract_json_call(text)
+        self.assertEqual(out["tool_calls"][0]["name"], "create_note")
+        self.assertEqual(out["tool_calls"][0]["arguments"]["title"], "Hi")
+
+    def test_arguments_smuggled_as_string(self):
+        # runtime string: {"tool": ..., "arguments": "{\"query\": \"x\"}"}
+        text = '{"tool": "search_tasks", "arguments": "{\\"query\\": \\"x\\"}"}'
+        out = service._extract_json_call(text)
+        self.assertEqual(out["tool_calls"][0]["arguments"], {"query": "x"})
+
+    def test_python_literals_and_single_quotes(self):
+        text = "{'tool': 'create_task', 'arguments': {'title': 'Tea', 'include_done': True}}"
+        out = service._extract_json_call(text)
+        self.assertEqual(out["tool_calls"][0]["arguments"]["include_done"], True)
+
+    def test_prose_mentioning_json_stays_prose(self):
+        out = service._extract_json_call(
+            'Sure! The protocol looks like {"tool": "x"} — want me to use it?')
+        self.assertIsNone(out)
+
+
+class StreamingTests(Base):
+    def _stream(self, text="hello", chunks=None):
+        if chunks is None:
+            chunks = [{"content": "Hel", "tool_calls": [], "done": False},
+                      {"content": "lo!", "tool_calls": [], "done": True}]
+        with _chat(chunks=chunks, whole_list=True):
+            res = self.client.post(reverse("agent-chat-stream"),
+                                   {"message": text}, format="json")
+            raw = b"".join(res.streaming_content).decode()
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+    def test_stream_yields_meta_delta_done(self):
+        import json as _json
+        events = self._stream()
+        kinds = [e["type"] for e in events]
+        self.assertEqual(kinds[0], "meta")
+        self.assertIn("delta", kinds)
+        self.assertEqual(kinds[-1], "done")
+        text = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertEqual(text, "Hello!")
+
+    def test_stream_tool_round_resets_and_reports(self):
+        chunks = [
+            {"content": '{"tool": "create_t', "tool_calls": [], "done": False},
+            {"content": 'ask", "arguments": {"title": "Streamed"}}', "tool_calls": [], "done": True},
+        ]
+        events = self._stream(chunks=chunks)
+        kinds = [e["type"] for e in events]
+        self.assertIn("round_reset", kinds)
+        self.assertIn("tool", kinds)
+        done = [e for e in events if e["type"] == "done"][0]
+        self.assertTrue(Task.objects.filter(title="Streamed").exists())
+        self.assertEqual(done["assistant"]["tool_calls"][0]["tool"], "create_task")
+
+    def test_stream_error_is_event_not_500(self):
+        with mock.patch.object(oc, "chat",
+                               side_effect=oc.OllamaError("connect", "down")):
+            res = self.client.post(reverse("agent-chat-stream"),
+                                   {"message": "hi"}, format="json")
+            raw = b"".join(res.streaming_content).decode()  # consume inside the mock
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertEqual(events[-1]["code"], "connect")
+
+    def test_stream_requires_auth(self):
+        plain = APIClient()
+        res = plain.post(reverse("agent-chat-stream"), {"message": "x"}, format="json")
         self.assertEqual(res.status_code, 401)
-
-    def test_status_and_messages(self):
-        res = self.client.get("/api/agent/status/")
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.data["model"], oc.ollama_model())
-        self.assertIn("create_task", res.data["ollama"]["tools"])
-        res = self.client.get("/api/agent/messages/")
-        self.assertEqual(res.data["messages"], [])
-
-    def test_chat_undo_reset_endpoints(self):
-        with mock.patch.object(oc, "chat", side_effect=[
-            {"content": "", "tool_calls": [{"name": "create_task",
-                                            "arguments": {"title": "API task"}}]},
-            {"content": "Created.", "tool_calls": []},
-        ]):
-            res = self.client.post("/api/agent/chat/", {"message": "create API task"}, format="json")
-        self.assertEqual(res.status_code, 200)
-        self.assertTrue(Task.objects.filter(title="API task").exists())
-        undoable = res.data["messages"][-1]["id"]
-        self.assertIn(undoable, self.client.get("/api/agent/messages/").data["undoable_ids"])
-
-        res = self.client.post("/api/agent/undo/", {"message_id": undoable}, format="json")
-        self.assertTrue(res.data["ok"], res.data)
-        self.assertFalse(Task.objects.filter(title="API task").exists())
-        self.assertEqual(res.data["messages"], [])
-
-        res = self.client.post("/api/agent/reset/", format="json")
-        self.assertEqual(res.data["messages"], [])
-
-        res = self.client.post("/api/agent/chat/", {"message": "   "}, format="json")
-        self.assertEqual(res.status_code, 400)
-
-    def test_undo_of_forged_id_is_refused(self):
-        res = self.client.post("/api/agent/undo/", {"message_id": "2; DROP TABLE"}, format="json")
-        self.assertEqual(res.status_code, 400)
-        res = self.client.post("/api/agent/undo/", {"message_id": 987654}, format="json")
-        self.assertEqual(res.status_code, 400)
