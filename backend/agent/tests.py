@@ -1,6 +1,9 @@
 """Agent tests: protocol handling, tools, backups/undo, model switching,
 memory clearing, and the streaming endpoint (mocked Ollama)."""
+import io
 import json
+import os
+import tempfile
 from pathlib import Path
 from django.db.utils import OperationalError
 from datetime import timedelta
@@ -13,7 +16,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from accounts.models import Profile
-from agent import oc, service, tools
+from agent import mcp_server, oc, service, tools
 from agent.store import data_dir, read_json, write_json
 from planner.models import Task
 
@@ -49,6 +52,13 @@ def _chat(content: str = "", calls: list | None = None, chunks: list | None = No
 
 class Base(TestCase):
     def setUp(self):
+        # Isolate the agent file store: tests must NEVER touch the live
+        # backend/agent/data dir (conversations, memory, backups, settings).
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"TEMPO_AGENT_DATA_DIR": tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         from django.contrib.auth import get_user_model
         self.user = get_user_model().objects.create_user("owner")
         self.token = Token.objects.create(user=self.user)
@@ -329,6 +339,17 @@ class ManagementEndpointTests(Base):
         self.client.post(reverse("agent-reset"), format="json")
         self.assertEqual(service.load_conversation()["messages"], [])
 
+    def test_chat_returns_json_502_when_ollama_fails(self):
+        # Regression: an Ollama failure (server down / missing model / GPU OOM)
+        # used to propagate uncaught from the blocking chat view, producing a
+        # Django HTML traceback page instead of a clean JSON error.
+        def boom(*args, **kwargs):
+            raise oc.OllamaError("http", "Ollama HTTP 500: cudaMalloc failed")
+        with mock.patch.object(oc, "chat", side_effect=boom):
+            res = self.client.post(reverse("agent-chat"), {"message": "hi"}, format="json")
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.json()["error"], "http")
+
 
 class ResilienceTests(Base):
     """A half-migrated DB (new app added, migrate not run) must degrade —
@@ -534,3 +555,88 @@ class StreamingTests(Base):
         plain = APIClient()
         res = plain.post(reverse("agent-chat-stream"), {"message": "x"}, format="json")
         self.assertEqual(res.status_code, 401)
+
+
+class McpServerTests(Base):
+    """The stdio MCP server (`manage.py run_mcp`): protocol handling and
+    owner-scoped tool execution."""
+
+    def _req(self, method, params=None, owner="user", req_id=1):
+        user = {"user": self.user, "none": None}[owner]
+        return mcp_server.handle({"jsonrpc": "2.0", "id": req_id,
+                                  "method": method, "params": params or {}}, user)
+
+    def test_initialize_handshake(self):
+        res = self._req("initialize")
+        self.assertEqual(res["result"]["protocolVersion"],
+                         mcp_server.PROTOCOL_VERSION)
+        self.assertEqual(res["result"]["serverInfo"]["name"], "tempo")
+
+    def test_ping(self):
+        self.assertEqual(self._req("ping")["result"], {})
+
+    def test_tools_list_is_mcp_shaped(self):
+        res = self._req("tools/list")
+        listed = res["result"]["tools"]
+        self.assertEqual(len(listed), len(tools.SPECS))
+        names = {t["name"] for t in listed}
+        self.assertIn("create_task", names)
+        self.assertIn("list_tasks", names)
+        for t in listed:
+            self.assertIn("description", t)
+            self.assertIn("inputSchema", t)
+
+    def test_tools_call_runs_owner_scoped_tool(self):
+        Task.objects.create(owner=self.user, title="MCP smoke")
+        other = type(self.user).objects.create_user("someone-else")
+        Task.objects.create(owner=other, title="not mine")
+        res = self._req("tools/call", {"name": "list_tasks",
+                                       "arguments": {"limit": 50}})
+        self.assertFalse(res["result"]["isError"])
+        payload = json.loads(res["result"]["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["result"]["count"], 1)
+
+    def test_tools_call_unknown_tool_is_error_result_not_protocol_error(self):
+        res = self._req("tools/call", {"name": "drop_table", "arguments": {}})
+        self.assertNotIn("error", res)
+        self.assertTrue(res["result"]["isError"])
+
+    def test_tools_call_without_owner(self):
+        res = self._req("tools/call", {"name": "list_tasks", "arguments": {}},
+                        owner="none")
+        self.assertTrue(res["result"]["isError"])
+
+    def test_mutating_call_takes_backup_first(self):
+        with mock.patch.object(service, "backup_db",
+                               wraps=service.backup_db) as bp:
+            res = self._req("tools/call", {"name": "create_task",
+                                           "arguments": {"title": "MCP made task"}})
+        bp.assert_called_once()
+        self.assertFalse(res["result"]["isError"])
+        self.assertTrue(Task.objects.filter(title="MCP made task").exists())
+
+    def test_readonly_call_takes_no_backup(self):
+        with mock.patch.object(service, "backup_db") as bp:
+            self._req("tools/call", {"name": "list_tasks", "arguments": {}})
+        bp.assert_not_called()
+
+    def test_unknown_method_gets_error_response(self):
+        res = self._req("bogus/method")
+        self.assertEqual(res["error"]["code"], -32601)
+
+    def test_owner_user_resolves_settings_username(self):
+        # Base creates the user "owner", matching settings.TEMPO_USERNAME
+        self.assertEqual(tools.owner_user(), self.user)
+
+    def test_serve_survives_malformed_input(self):
+        inbound = ("not json at all\n"
+                   '{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+                   '{"jsonrpc":"2.0","id":2,"method":"bogus/method"}\n')
+        out = io.StringIO()
+        mcp_server.serve(io.StringIO(inbound), out)  # exits cleanly on EOF
+        lines = [json.loads(line) for line in out.getvalue().splitlines()
+                 if line.strip()]
+        self.assertEqual(lines[0]["error"]["code"], -32700)  # parse error
+        self.assertEqual(lines[1]["result"], {})             # ping
+        self.assertEqual(lines[2]["error"]["code"], -32601)  # unknown method

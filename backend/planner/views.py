@@ -29,12 +29,20 @@ from .serializers import (EventSerializer, HolidaySerializer, RecurrenceOverride
 
 
 def parse_dt_param(value, param_name):
-    """Parse an ISO datetime query parameter; raises DRF ValidationError (400)."""
+    """Parse an ISO datetime query parameter; raises DRF ValidationError (400).
+
+    Always returns an AWARE datetime. Values without an explicit UTC offset
+    (e.g. ``start=2026-12-08``) are interpreted as UTC, matching the API's
+    convention. A naive value here would crash recurrence expansion, which
+    compares against timezone-aware occurrences.
+    """
     if not value:
         return None
     parsed = parse_datetime(value)
     if parsed is None:
         raise ValidationError({param_name: f"Must be an ISO datetime, got '{value}'."})
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, ZoneInfo("UTC"))
     return parsed
 
 

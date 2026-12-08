@@ -5,9 +5,12 @@ from django.contrib import admin
 from django.urls import include, path
 
 from accounts.urls import preferences_patterns
+from config.health import health
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("health", health, name="health"),
+    path("health/", health),
     path("api/auth/", include("accounts.urls")),
     path("api/", include(preferences_patterns)),
     path("api/", include("planner.urls")),

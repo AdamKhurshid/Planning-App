@@ -43,7 +43,12 @@ def chat(request):
         return Response({"error": "empty message"}, status=400)
     if len(text) > 4000:
         return Response({"error": "message too long (max 4000 chars)"}, status=400)
-    result = service.run_turn(request.user, text)
+    try:
+        result = service.run_turn(request.user, text)
+    except oc.OllamaError as exc:
+        # Ollama down / model missing / GPU OOM — surface as clean JSON, never
+        # a Django traceback page (the streaming endpoint does the same).
+        return Response({"error": exc.kind, "detail": str(exc)}, status=502)
     return Response(result)
 
 

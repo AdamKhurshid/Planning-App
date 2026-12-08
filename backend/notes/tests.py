@@ -1,7 +1,10 @@
 """Notes API tests: CRUD, image uploads (alt text required), the AI section,
 and the migration-guard 503."""
+import os
 import tempfile
 from unittest import mock
+
+from django.test import override_settings
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
@@ -17,6 +20,19 @@ from .models import Note
 
 class Base(APITestCase):
     def setUp(self):
+        # Isolate the shared agent file store — a notes test run must never
+        # touch the live backend/agent/data dir.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {"TEMPO_AGENT_DATA_DIR": tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # image uploads must not leak files into the real backend/media dir
+        media_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(media_tmp.cleanup)
+        media_override = override_settings(MEDIA_ROOT=media_tmp.name)
+        media_override.enable()
+        self.addCleanup(media_override.disable)
         from django.contrib.auth import get_user_model
         self.user = get_user_model().objects.create_user("owner")
         self.token = Token.objects.create(user=self.user)

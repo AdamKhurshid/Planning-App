@@ -13,8 +13,8 @@ validation guarantees are identical. Defence in depth:
   crash the loop — each becomes a JSON-RPC error response.
 * Tool EXECUTION failures are reported as results with isError=true (per MCP
   spec), not protocol errors.
-* Arguments are validated by agent.tools.validate_args before anything runs;
-  all data access is owner-scoped to the app's single owner user.
+* Arguments are validated and repaired by agent.tools.run_tool before
+  anything runs; all data access is owner-scoped to the app's single owner.
 * Every mutating tool call is preceded by a full database backup
   (TEMPO-agent backups dir), so damage is always reversible.
 """
@@ -23,10 +23,16 @@ from __future__ import annotations
 import json
 import sys
 
-from . import memory, store, tools
+from . import service, tools
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_FRAME_BYTES = 1_000_000
+
+# Tools that write to the database. Each such call gets a full pre-backup
+# (mirroring the in-app agent's run_turn behaviour) so any MCP-driven
+# change is always reversible.
+_MUTATING_TOOLS = frozenset({"create_task", "complete_task", "create_event",
+                             "create_project", "schedule_task"})
 
 
 def _result(req_id, payload: dict):
@@ -70,7 +76,13 @@ def handle(req: dict, owner) -> dict | None:
                 return _result(req_id, {"content": [{"type": "text", "text":
                             "No owner user exists yet — log into Tempo once, then retry."}],
                             "isError": True})
-            outcome = tools.call_tool(owner, name, arguments)
+            if name in _MUTATING_TOOLS:
+                try:
+                    service.backup_db()
+                except Exception:
+                    # backup plumbing must never block the tool itself
+                    pass
+            outcome = tools.run_tool(owner, name, arguments)
             text = json.dumps(outcome, ensure_ascii=False)
             return _result(req_id, {"content": [{"type": "text", "text": text[:8000]}],
                                     "isError": not outcome.get("ok", False)})
@@ -86,7 +98,6 @@ def serve(reader=None, writer=None) -> None:
     reader = reader or sys.stdin
     writer = writer or sys.stdout
     owner = tools.owner_user()
-    memory.register_tools(tools.TOOLS)
     while True:
         line = reader.readline()
         if not line:

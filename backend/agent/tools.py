@@ -514,6 +514,25 @@ def run_tool(user, name: str, arguments: dict) -> dict:
     return outcome
 
 
+def owner_user():
+    """The app's single owner user (created at first login), or None if
+    nobody has logged in yet. The MCP server scopes every tool call to
+    this user — there is exactly one owner in this app."""
+    from django.conf import settings
+    from django.contrib.auth import get_user_model
+    return get_user_model().objects.filter(
+        username=settings.TEMPO_USERNAME).first()
+
+
+def tool_specs() -> list:
+    """The SPECS schemas re-shaped for MCP tools/list responses:
+    name/description/inputSchema instead of the OpenAI wrapper."""
+    return [{"name": s["function"]["name"],
+             "description": s["function"]["description"],
+             "inputSchema": s["function"]["parameters"]}
+            for s in SPECS]
+
+
 def _arg_names(name: str) -> list:
     for spec in SPECS:
         if spec["function"]["name"] == name:

@@ -75,6 +75,17 @@ class CalendarAPITests(APITestCase):
         self.assertTrue(r.data["events"][0]["is_recurring"])
         self.assertEqual(r.data["blocks"][0]["title"], "Work")
 
+    def test_offsetless_params_do_not_crash_expansion(self):
+        # Regression: start/end without a UTC offset used to arrive naive and
+        # 500'd in recurrence expansion (naive vs aware comparison).
+        s = datetime(2030, 1, 7, 9, tzinfo=ZoneInfo("UTC"))
+        Event.objects.create(owner=self.user, title="Plain", start=s, end=s + timedelta(hours=1))
+        Event.objects.create(owner=self.user, title="Recurring", start=s, end=s + timedelta(hours=1),
+                             recurrence_rule="FREQ=DAILY;COUNT=3")
+        r = self.client.get("/api/calendar/", {"start": "2030-01-07", "end": "2030-01-10"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.data["events"]), 4)   # 1 plain + 3 occurrences
+
     def test_validation_and_auth(self):
         self.assertEqual(self.client.get("/api/calendar/").status_code, 400)
         self.assertEqual(self.client.get("/api/calendar/", {"start": "2030-01-01T00:00:00Z",

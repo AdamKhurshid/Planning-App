@@ -4,3 +4,5 @@ __pycache__/
 staticfiles/
 *.egg-info/
 .venv/
+media/
+db.sqlite3
