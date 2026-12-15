@@ -188,6 +188,21 @@ export function EventSheet({
     }
   }
 
+  async function endSeries() {
+    if (eventId == null || !originalDate) return;
+    setBusy(true);
+    try {
+      // Ends the series after this occurrence: it and everything before it
+      // stay; nothing after it is ever generated again.
+      await endpoints.endEventSeries(eventId, originalDate);
+      onClose(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Cannot reach the server.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Sheet visible={visible} title={eventId == null ? "New event" : "Edit event"} onClose={() => onClose(false)}>
       {eventId != null && isRecurring && !!originalDate ? (
@@ -266,6 +281,16 @@ export function EventSheet({
           title={occurrenceEdit ? "Delete this event" : "Delete event"}
           variant="danger"
           onPress={remove}
+          disabled={busy}
+        />
+      ) : null}
+      {eventId != null && isRecurring && originalDate ? (
+        // Anchored to the occurrence the user opened: it and everything
+        // before it stay; nothing after it is generated again.
+        <Button
+          title="delete all repititions of an event after this one"
+          variant="danger"
+          onPress={endSeries}
           disabled={busy}
         />
       ) : null}

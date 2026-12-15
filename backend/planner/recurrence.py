@@ -27,6 +27,20 @@ def validate_rrule(rule: str) -> None:
         raise ValueError(f"Invalid recurrence rule: {exc}") from exc
 
 
+def truncate_rule(rule: str, until_date) -> str:
+    """End a series after ``until_date`` (a local calendar date).
+
+    Drops any existing UNTIL / COUNT and appends UNTIL=<day>T23:59:59, so
+    the chosen occurrence is the last one generated — past occurrences stay
+    exactly as they were, nothing after it ever appears again. The UNTIL is
+    naive (no timezone) to match the naive local datetimes expand_event()
+    iterates over, which keeps it DST-safe."""
+    parts = [p for p in rule.split(";")
+             if p and not p.upper().startswith(("UNTIL=", "COUNT="))]
+    parts.append(f"UNTIL={until_date.strftime('%Y%m%dT235959')}")
+    return ";".join(parts)
+
+
 def _localize(naive: datetime, tz: ZoneInfo) -> datetime:
     return naive.replace(tzinfo=tz)
 

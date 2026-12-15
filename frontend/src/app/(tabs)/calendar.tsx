@@ -524,7 +524,9 @@ function MultiDayGrid({
    * re-render detaches the measured node, yielding zero rects); native uses
    * the async bridge. Zero-size results are dropped. */
   function measureColumns(): void {
-    const entries = [...colRefs.current.entries()].sort((a, b) => a[0] - b[0]);
+    // Skip detached (null) columns defensively: a stale entry would otherwise
+    // throw on `el.getBoundingClientRect` and leave colRectsRef stale.
+    const entries = [...colRefs.current.entries()].filter(([, node]) => node).sort((a, b) => a[0] - b[0]);
     const rects: Rect[] = [];
     let pending = entries.length;
     if (pending === 0) return;
@@ -732,7 +734,13 @@ function MultiDayGrid({
               onResizeEnd={onResizeEnd}
               onToggleDone={onToggleDone}
               onDragLock={dragLock}
-              registerRef={(node) => colRefs.current.set(colIndex, node)}
+              registerRef={(node) => {
+                // Delete on detach: a reused instance (mode switches like
+                // week↔5-day keep this component mounted) would otherwise keep
+                // stale null entries that measureColumns then derefs.
+                if (node) colRefs.current.set(colIndex, node);
+                else colRefs.current.delete(colIndex);
+              }}
             />
           );
         })}

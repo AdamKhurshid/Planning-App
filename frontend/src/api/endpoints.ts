@@ -394,6 +394,11 @@ export const endpoints = {
     body: { original_date: string; is_cancelled?: boolean; patch?: Record<string, string>; reset?: boolean },
   ) => api<unknown>(`/api/events/${id}/override/`, { method: "POST", body }),
 
+  // End a recurring series after one occurrence: the past stays, the
+  // future stops (the rule gains an UNTIL bound — nothing is hard-deleted).
+  endEventSeries: (id: number, original_date: string) =>
+    api<EventEntry>(`/api/events/${id}/end_series/`, { method: "POST", body: { original_date } }),
+
   // Export: real files (JSON dump / ICS calendar), downloaded via the browser.
   exportJSON: () => downloadFile("/api/export/?type=json", "tempo-export.json"),
   exportICS: () => downloadFile("/api/export/?type=ics", "tempo-calendar.ics"),

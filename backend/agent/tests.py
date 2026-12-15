@@ -56,7 +56,12 @@ class Base(TestCase):
         # backend/agent/data dir (conversations, memory, backups, settings).
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        patcher = mock.patch.dict(os.environ, {"TEMPO_AGENT_DATA_DIR": tmp.name})
+        patcher = mock.patch.dict(os.environ, {
+            "TEMPO_AGENT_DATA_DIR": tmp.name,
+            # legacy tests exercise the Ollama path (template probe, /api/*);
+            # StrataTests re-enables the default provider below
+            "TEMPO_AGENT_PROVIDER": "ollama",
+        })
         patcher.start()
         self.addCleanup(patcher.stop)
         from django.contrib.auth import get_user_model
@@ -640,3 +645,163 @@ class McpServerTests(Base):
         self.assertEqual(lines[0]["error"]["code"], -32700)  # parse error
         self.assertEqual(lines[1]["result"], {})             # ping
         self.assertEqual(lines[2]["error"]["code"], -32601)  # unknown method
+
+
+class _FakeResp:
+    """Stands in for the urlopen() response: context-manager, .read(),
+    line iteration, and .close() — covering both client paths."""
+
+    def __init__(self, body: bytes = b"", lines: list | None = None):
+        self._body = body
+        self._lines = lines or []
+
+    def read(self):
+        return self._body
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def close(self):
+        pass
+
+
+def _sse(*objs) -> list:
+    """OpenAI-style SSE wire lines (keep-alive comments included)."""
+    lines = [b": keep-alive", b""]
+    for o in objs:
+        if o == "[DONE]":
+            lines.append(b"data: [DONE]")
+        else:
+            lines.append(("data: " + json.dumps(o)).encode())
+    return lines
+
+
+def _tool_call_sse(name: str = "create_task",
+                   args_json: str = '{"title": "Broccoli"}') -> list:
+    """One streamed tool call: id/name first, arguments as fragments,
+    then finish_reason — exactly how Strata/Ollama's OpenAI endpoint sends."""
+    mid = max(1, len(args_json) // 2)
+    return _sse(
+        {"choices": [{"delta": {"role": "assistant", "content": ""},
+                      "finish_reason": None}]},
+        {"choices": [{"delta": {"reasoning_content": "thinking…"},
+                      "finish_reason": None}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function",
+             "function": {"name": name, "arguments": ""}}]},
+            "finish_reason": None}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": args_json[:mid]}}]},
+            "finish_reason": None}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": args_json[mid:]}}]},
+            "finish_reason": None}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        "[DONE]",
+    )
+
+
+class StrataTests(Base):
+    """Strata (OpenAI-compatible) is the DEFAULT provider."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"TEMPO_AGENT_PROVIDER": "strata"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_defaults_point_at_strata(self):
+        self.assertEqual(oc.provider(), "strata")
+        self.assertEqual(oc.host(), "http://127.0.0.1:8080")
+        self.assertEqual(oc.default_model(), "qwen4-35b-a3b-ud-iq3_xxs")
+        self.assertEqual(oc.active_model(), "qwen4-35b-a3b-ud-iq3_xxs")
+
+    def test_env_overrides(self):
+        with mock.patch.dict(os.environ, {"TEMPO_STRATA_HOST": "http://example:9999/",
+                                          "TEMPO_STRATA_MODEL": "other-model"}):
+            self.assertEqual(oc.host(), "http://example:9999")
+            self.assertEqual(oc.default_model(), "other-model")
+
+    def test_native_tools_without_probe(self):
+        # OpenAI-compatible servers speak the tools protocol natively —
+        # no /api/show template probe, nothing cached
+        probe = data_dir() / "native_tools.json"
+        probe.unlink(missing_ok=True)
+        self.assertTrue(oc.native_tools_supported())
+        self.assertFalse(probe.exists())
+
+    def test_mode_is_native_for_strata(self):
+        self.assertEqual(service.mode_for(self.user), "native")
+
+    def test_list_models_maps_openai_shape(self):
+        body = json.dumps({"data": [{"id": "qwen4-35b-a3b", "owned_by": "strata"}]}).encode()
+        with mock.patch.object(oc, "_request", return_value=_FakeResp(body=body)):
+            models = oc.list_models()
+        self.assertEqual(models, [{"name": "qwen4-35b-a3b", "size": 0,
+                                   "family": "strata"}])
+
+    def test_ping_probes_v1_models(self):
+        body = json.dumps({"data": [{"id": oc.active_model()}]}).encode()
+        seen = []
+
+        def fake_request(path, payload, timeout):
+            seen.append(path)
+            return _FakeResp(body=body)
+
+        with mock.patch.object(oc, "_request", side_effect=fake_request):
+            probe = oc.ping()
+        self.assertTrue(probe["ok"])
+        self.assertEqual(probe["provider"], "strata")
+        self.assertTrue(probe["pulled"])
+        self.assertEqual(seen, ["/v1/models"])
+
+    def test_chat_parses_sse_and_assembles_tool_calls(self):
+        stream = _FakeResp(lines=_tool_call_sse())
+        with mock.patch.object(oc, "_request", return_value=stream):
+            out = oc.collect(oc.chat([{"role": "user", "content": "hi"}]))
+        self.assertEqual(out["content"], "")
+        self.assertEqual(out["tool_calls"],
+                         [{"function": {"name": "create_task",
+                                        "arguments": {"title": "Broccoli"}}}])
+
+    def test_chat_streams_content_deltas(self):
+        stream = _FakeResp(lines=_sse(
+            {"choices": [{"delta": {"content": "Hel"}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": "lo"}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            "[DONE]"))
+        with mock.patch.object(oc, "_request", return_value=stream):
+            chunks = list(oc.chat([{"role": "user", "content": "hi"}]))
+        self.assertEqual("".join(c["content"] for c in chunks), "Hello")
+        self.assertTrue(chunks[-1]["done"])
+        self.assertFalse(any(c["tool_calls"] for c in chunks))
+
+    def test_full_turn_runs_tools_against_strata(self):
+        # First model call: a native tool call; second: the final reply.
+        # The tool really runs (test DB), proving the strata chunk shape
+        # feeds the native path of the turn engine unchanged.
+        calls = {"n": 0}
+
+        def fake_request(path, payload, timeout):
+            self.assertEqual(path, "/v1/chat/completions")
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeResp(lines=_tool_call_sse())
+            return _FakeResp(lines=_sse(
+                {"choices": [{"delta": {"content": "Done."},
+                              "finish_reason": "stop"}]},
+                "[DONE]"))
+
+        with mock.patch.object(oc, "_request", side_effect=fake_request):
+            out = service.run_turn(self.user, "add broccoli")
+        self.assertTrue(Task.objects.filter(title="Broccoli").exists())
+        self.assertEqual(out["mode"], "native")
+        self.assertEqual(out["assistant_message"]["tool_calls"][0]["tool"],
+                         "create_task")
+        self.assertEqual(calls["n"], 2)

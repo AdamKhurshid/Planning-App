@@ -8,7 +8,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
 from .models import Event, RecurrenceOverride, TimeBlock, Task
-from .recurrence import expand_event, validate_rrule
+from .recurrence import expand_event, truncate_rule, validate_rrule
 
 NY = ZoneInfo("America/New_York")
 
@@ -57,6 +57,16 @@ class ExpandTests(TestCase):
         with self.assertRaises(ValueError):
             validate_rrule("NOT A RULE")
 
+    def test_truncate_rule(self):
+        # Keeps the rule's shape, drops any old bound, appends the new UNTIL.
+        self.assertEqual(truncate_rule("FREQ=WEEKLY;BYDAY=MO", date(2030, 1, 9)),
+                         "FREQ=WEEKLY;BYDAY=MO;UNTIL=20300109T235959")
+        self.assertEqual(truncate_rule("FREQ=DAILY;UNTIL=20300601T000000", date(2030, 1, 9)),
+                         "FREQ=DAILY;UNTIL=20300109T235959")
+        self.assertEqual(truncate_rule("FREQ=DAILY;COUNT=10", date(2030, 1, 9)),
+                         "FREQ=DAILY;UNTIL=20300109T235959")
+        validate_rrule(truncate_rule("FREQ=WEEKLY;BYDAY=MO,WE", date(2030, 1, 9)))
+
 
 class CalendarAPITests(APITestCase):
     def setUp(self):
@@ -98,3 +108,93 @@ class CalendarAPITests(APITestCase):
                                               "end": "2030-01-07T10:00:00Z", "recurrence_rule": "garbage"}, format="json")
         self.assertEqual(r.status_code, 400)
         self.assertIn("recurrence_rule", r.data)
+
+
+class EndSeriesTests(APITestCase):
+    """POST /api/events/{id}/end_series/ — end a recurring series after one
+    occurrence: the past stays exactly as it was, the future stops."""
+
+    def setUp(self):
+        from accounts.models import Profile
+        self.user = get_user_model().objects.create_user(username="owner")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=self.user).key}")
+        Profile.objects.update_or_create(user=self.user, defaults={"timezone": "UTC"})
+
+    def ev(self, rule="FREQ=DAILY", start=datetime(2030, 1, 7, 9, tzinfo=ZoneInfo("UTC"))):
+        return Event.objects.create(owner=self.user, title="Standup", start=start,
+                                    end=start + timedelta(hours=1), recurrence_rule=rule)
+
+    def end(self, event_id, original_date):
+        return self.client.post(f"/api/events/{event_id}/end_series/",
+                                {"original_date": original_date}, format="json")
+
+    def occurrences(self, event, tz=ZoneInfo("UTC")):
+        return expand_event(event, datetime(2030, 1, 1, tzinfo=tz),
+                            datetime(2030, 3, 1, tzinfo=tz), tz)
+
+    def test_end_series_stops_after_chosen_occurrence(self):
+        e = self.ev()
+        r = self.end(e.id, "2030-01-08")
+        self.assertEqual(r.status_code, 200)
+        e.refresh_from_db()
+        self.assertEqual(e.recurrence_rule, "FREQ=DAILY;UNTIL=20300108T235959")
+        # Jan 7 + Jan 8 remain; nothing after — and the past is untouched.
+        self.assertEqual([o["original_date"] for o in self.occurrences(e)],
+                         [date(2030, 1, 7), date(2030, 1, 8)])
+
+    def test_end_series_on_first_occurrence_keeps_only_it(self):
+        e = self.ev()
+        r = self.end(e.id, "2030-01-07")
+        self.assertEqual(r.status_code, 200)
+        e.refresh_from_db()
+        self.assertEqual([o["original_date"] for o in self.occurrences(e)], [date(2030, 1, 7)])
+
+    def test_end_series_strips_existing_until_and_count(self):
+        e = self.ev(rule="FREQ=DAILY;COUNT=10;UNTIL=20300601T000000")
+        r = self.end(e.id, "2030-01-09")
+        self.assertEqual(r.status_code, 200)
+        e.refresh_from_db()
+        self.assertEqual(e.recurrence_rule, "FREQ=DAILY;UNTIL=20300109T235959")
+        self.assertEqual(len(self.occurrences(e)), 3)   # Jan 7, 8, 9
+
+    def test_end_series_keeps_other_rule_parts(self):
+        e = self.ev(rule="FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=1")
+        r = self.end(e.id, "2030-01-09")   # the Wednesday
+        self.assertEqual(r.status_code, 200)
+        e.refresh_from_db()
+        self.assertTrue(e.recurrence_rule.startswith("FREQ=WEEKLY;BYDAY=MO,WE;INTERVAL=1;UNTIL="))
+        self.assertEqual([o["original_date"] for o in self.occurrences(e)],
+                         [date(2030, 1, 7), date(2030, 1, 9)])
+
+    def test_end_series_is_dst_safe(self):
+        # US DST starts 2030-03-10; ending after the post-DST occurrence
+        # still lands on 09:00 local wall-clock time.
+        from accounts.models import Profile
+        ny = ZoneInfo("America/New_York")
+        Profile.objects.update_or_create(user=self.user, defaults={"timezone": "America/New_York"})
+        e = self.ev(rule="FREQ=WEEKLY", start=datetime(2030, 3, 4, 9, tzinfo=ny))
+        r = self.end(e.id, "2030-03-11")
+        self.assertEqual(r.status_code, 200)
+        e.refresh_from_db()
+        occ = expand_event(e, datetime(2030, 3, 1, tzinfo=ny), datetime(2030, 3, 31, tzinfo=ny), ny)
+        self.assertEqual([o["start"].strftime("%a %d %H:%M") for o in occ],
+                         ["Mon 04 09:00", "Mon 11 09:00"])
+
+    def test_end_series_rejects_non_occurrence_date(self):
+        e = self.ev(rule="FREQ=WEEKLY")   # Mondays only
+        r = self.end(e.id, "2030-01-09")  # a Wednesday
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("original_date", r.data)
+        e.refresh_from_db()
+        self.assertEqual(e.recurrence_rule, "FREQ=WEEKLY")   # untouched
+
+    def test_end_series_rejects_bad_date(self):
+        e = self.ev()
+        r = self.end(e.id, "01-09-2030")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("original_date", r.data)
+
+    def test_end_series_requires_a_recurring_event(self):
+        e = self.ev(rule="")
+        r = self.end(e.id, "2030-01-07")
+        self.assertEqual(r.status_code, 400)

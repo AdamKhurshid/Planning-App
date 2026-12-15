@@ -135,6 +135,43 @@ class TaskTests(BaseAPITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(Task.objects.get(pk=b["id"]).position, 0)
 
+    def test_reorder_unsectioned_keeps_project(self):
+        # Regression: the project page reorders its unsectioned list with
+        # section_id: null — that must NOT eject tasks from their project.
+        a = self._create_task(title="A", section=None, project=self.project.id).data
+        b = self._create_task(title="B", section=None, project=self.project.id).data
+        self.assertEqual(a["project"], self.project.id)
+        response = self.client.post("/api/tasks/reorder/", {"items": [
+            {"id": b["id"], "position": 0, "section_id": None},
+            {"id": a["id"], "position": 1, "section_id": None},
+        ]}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        for task_id in (a["id"], b["id"]):
+            task = Task.objects.get(pk=task_id)
+            self.assertIsNone(task.section_id)
+            self.assertEqual(task.project_id, self.project.id)
+
+    def test_reorder_into_section_sets_project(self):
+        # Reordering a standalone task INTO a section still re-parents it.
+        a = self._create_task(title="A", section=None).data
+        response = self.client.post("/api/tasks/reorder/", {"items": [
+            {"id": a["id"], "position": 0, "section_id": self.section.id},
+        ]}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        task = Task.objects.get(pk=a["id"])
+        self.assertEqual(task.section_id, self.section.id)
+        self.assertEqual(task.project_id, self.project.id)
+
+    def test_move_unsection_keeps_project(self):
+        # Regression: TaskSheet un-sections via move {section_id: null} —
+        # the section goes away, the project link stays (serializer parity).
+        task_id = self._create_task().data["id"]
+        response = self.client.post(f"/api/tasks/{task_id}/move/", {"section_id": None}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        task = Task.objects.get(pk=task_id)
+        self.assertIsNone(task.section_id)
+        self.assertEqual(task.project_id, self.project.id)
+
     def test_unscheduled_filter(self):
         task_id = self._create_task().data["id"]
         self.assertEqual(len(self.client.get("/api/tasks/", {"unscheduled": "true"}).data), 1)

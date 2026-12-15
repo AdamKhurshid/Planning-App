@@ -23,7 +23,7 @@ from .models import Event, Holiday, RecurrenceOverride, Task, TaskOccurrenceDone
 from .recurring_tasks import materialize_recurring_task
 from .holidays import available_countries, holidays_in_range
 from .prayer import calculate_prayer_times
-from .recurrence import PATCHABLE_FIELDS, expand_events
+from .recurrence import PATCHABLE_FIELDS, expand_events, truncate_rule, validate_rrule
 from .serializers import (EventSerializer, HolidaySerializer, RecurrenceOverrideSerializer,
                           TaskSerializer, TimeBlockSerializer)
 
@@ -143,6 +143,39 @@ class EventViewSet(OwnedViewSet):
             defaults={"is_cancelled": is_cancelled, "patch": patch, "owner": event.owner},
         )
         return Response(RecurrenceOverrideSerializer(obj).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"])
+    def end_series(self, request, pk=None):
+        """POST {original_date} — end the recurring series after this one
+        occurrence: past occurrences stay exactly as they were, and nothing
+        after the chosen one is ever generated again. The rule is truncated
+        with an UNTIL bound, not by deleting rows — the series' history is
+        the event's own past, which no override can touch."""
+        event = self.get_object()
+        if not event.recurrence_rule:
+            raise ValidationError({"detail": "This event does not repeat."})
+
+        day = parse_date_param(request.data.get("original_date"), "original_date")
+        if day is None:
+            raise ValidationError({"original_date": "Must be a YYYY-MM-DD date."})
+
+        # The chosen day must be a real occurrence of the series — otherwise
+        # the UNTIL bound would silently cut the series at an arbitrary
+        # point. Occurrences are naive local wall-clock times (see
+        # recurrence.expand_event), so compare in the same frame.
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        tz = ZoneInfo(profile.timezone)
+        local_start = event.start.astimezone(tz).replace(tzinfo=None)
+        rule = rrulestr(event.recurrence_rule, dtstart=local_start)
+        day_start = datetime.combine(day, time.min)
+        day_end = datetime.combine(day, time.max)
+        if not rule.between(day_start, day_end, inc=True):
+            raise ValidationError({"original_date": "That date is not part of this series."})
+
+        event.recurrence_rule = truncate_rule(event.recurrence_rule, day)
+        validate_rrule(event.recurrence_rule)
+        event.save(update_fields=["recurrence_rule", "updated_at"])
+        return Response(EventSerializer(event).data, status=status.HTTP_200_OK)
 
 
 def cascade_soft_delete(tasks_qs) -> int:
@@ -416,7 +449,12 @@ class TaskViewSet(OwnedViewSet):
         if "section_id" in data:
             section = self._validated_section(data["section_id"]) if data["section_id"] is not None else None
             task.section = section
-            task.project = section.project if section else None
+            # Only attaching to a section re-parents the task; un-sectioning
+            # keeps the project link (mirrors TaskSerializer.validate) —
+            # otherwise reordering an unsectioned list would eject every
+            # task from its project.
+            if section is not None:
+                task.project = section.project
         elif "project_id" in data and task.section_id is None:
             task.project = self._validated_project(data["project_id"]) if data["project_id"] is not None else None
 
@@ -444,7 +482,9 @@ class TaskViewSet(OwnedViewSet):
             if "section_id" in item:
                 section = self._validated_section(item["section_id"]) if item["section_id"] is not None else None
                 task.section = section
-                task.project = section.project if section else None
+                # Un-sectioning keeps the project link (mirrors move()).
+                if section is not None:
+                    task.project = section.project
             if "position" in item:
                 try:
                     task.position = max(0, int(item["position"]))
