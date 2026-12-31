@@ -120,6 +120,8 @@ WSGI_APPLICATION = "config.wsgi.application"
 # SQLite during development; set TEMPO_DB_ENGINE=postgres (plus credentials)
 # for production. No code changes needed to switch.
 if env("TEMPO_DB_ENGINE") == "postgres":
+
+
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
