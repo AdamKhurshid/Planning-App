@@ -9,7 +9,7 @@
 import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-export const API_URL: string = "http://100.117.117.81:8083";
+export const API_URL: string = "https://aiserver-precision-7770-qeb-2022b.tailfc061c.ts.net";
 
 const QUEUE_KEY = "tempo.offline_queue.v1";
 
