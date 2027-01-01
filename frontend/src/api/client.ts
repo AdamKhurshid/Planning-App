@@ -9,8 +9,7 @@
 import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-export const API_URL: string =
-  process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
+export const API_URL: string = "http://100.117.117.81:8083";
 
 const QUEUE_KEY = "tempo.offline_queue.v1";
 
