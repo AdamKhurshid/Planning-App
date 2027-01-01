@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "strata/nemochonk-iq3_xxs",
+  "provider": {
+    "strata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Strata (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "nemochonk-iq3_xxs": {
+          "name": "NemoChonk IQ3_XXS"
+        }
+      }
+    }
+  }
+}

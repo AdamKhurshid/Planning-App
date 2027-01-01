@@ -36,7 +36,7 @@
     "web": "expo start --web",
     "export:web": "expo export --platform web",
     "predeploy": "npm run export:web",
-    "deploy": "gh-pages -d dist",
+    "deploy": "gh-pages --nojekyll -d dist",
     "lint": "expo lint"
   },
   "private": true

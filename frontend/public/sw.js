@@ -1,11 +1,13 @@
 /* Tempo PWA service worker: app-shell caching for offline use.
  * - Navigation requests: network-first, fall back to the cached shell when
  *   offline (so the PWA still opens without connectivity).
- * - Hashed static assets (/_expo/...): cache-first, they are immutable.
+ * - Hashed static assets (BASE_PATH/_expo/...): cache-first, they are immutable.
  * - The backend API is never cached here; data sync/offline queueing is a
  *   Phase 6 concern handled in the app layer. */
-const CACHE_NAME = "tempo-shell-v1";
-const SHELL_ROUTES = ["/"];
+const CACHE_NAME = "tempo-shell-v2";
+const BASE_PATH = new URL(self.registration.scope).pathname.replace(/\/$/, "");
+const SHELL_URL = `${BASE_PATH}/`;
+const SHELL_ROUTES = [SHELL_URL];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -33,7 +35,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return; // backend API: network only
   if (url.pathname.startsWith("/api/")) return;
 
-  const isStaticAsset = url.pathname.startsWith("/_expo/") || /\.(js|css|png|jpg|jpeg|svg|woff2?|ttf|ico|json)$/.test(url.pathname);
+  const isStaticAsset = url.pathname.startsWith(`${BASE_PATH}/_expo/`) || /\.(js|css|png|jpg|jpeg|svg|woff2?|ttf|ico|json)$/.test(url.pathname);
 
   if (isStaticAsset) {
     event.respondWith(
@@ -51,6 +53,6 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (request.mode === "navigate") {
-    event.respondWith(fetch(request).catch(() => caches.match("/")));
+    event.respondWith(fetch(request).catch(() => caches.match(SHELL_URL)));
   }
 });

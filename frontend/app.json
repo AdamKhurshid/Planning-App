@@ -25,6 +25,9 @@
       "themeColor": "#4F46E5",
       "backgroundColor": "#F6F7FB"
     },
+    "experiments": {
+      "baseUrl": "/Planning-App"
+    },
     "plugins": [
       "expo-router",
       [

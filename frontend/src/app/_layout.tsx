@@ -7,6 +7,9 @@ import { Stack, useSegments, useRouter } from "expo-router";
 import { AuthProvider, useAuth } from "@/auth/AuthContext";
 import { colors } from "@/theme";
 
+// Must match expo.experiments.baseUrl in app.json.
+const WEB_BASE_PATH = "/Planning-App";
+
 function RouteGuard() {
   const { status } = useAuth();
   const segments = useSegments();
@@ -74,12 +77,14 @@ export default function RootLayout() {
     if (!document.querySelector('link[rel="manifest"]')) {
       const link = document.createElement("link");
       link.rel = "manifest";
-      link.href = "/manifest.json";
+      link.href = `${WEB_BASE_PATH}/manifest.json`;
       document.head.appendChild(link);
     }
-    // Register the app-shell service worker.
+    // Register the app-shell service worker within the repository's base path.
     if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {
+      navigator.serviceWorker.register(`${WEB_BASE_PATH}/sw.js`, {
+        scope: `${WEB_BASE_PATH}/`,
+      }).catch(() => {
         // Service worker is an enhancement — never block the app.
       });
     }
