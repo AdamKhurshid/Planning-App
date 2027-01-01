@@ -1,0 +1,8 @@
+*.pyc
+__pycache__/
+.env
+staticfiles/
+*.egg-info/
+.venv/
+media/
+db.sqlite3
